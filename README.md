@@ -15,6 +15,7 @@
 - 타임스탬프 기준으로 구간 분할 (정밀 자르기/재인코딩으로 정확히 컷)
 - **🔗 유튜브 URL에서 챕터 자동 불러오기** — URL만 넣으면 타임스탬프 칸 자동 채움
 - **📌 파일 선택 시 자동 로드** — 이 앱으로 받은 영상은 저장된 주소에서 챕터를 자동으로 불러옴
+- **🎵 MP3로 변환** — 선택한 영상을 같은 폴더에 MP3(192kbps)로 추출, 진행률 표시
 - 작업 완료 시 화면 배너 + 토스트 알림
 
 ```
@@ -25,7 +26,9 @@ yank/
 ├── ffmpeg.exe          ← Windows 전용 (Win에서만 사용)
 ├── ffprobe.exe         ← Windows 전용 (Win에서만 사용)
 ├── Dockerfile          ← 컨테이너 이미지 정의
-├── docker-compose.yml  ← 시놀로지/클라우드 배포용
+├── docker-compose.yml  ← 소스에서 직접 빌드해 실행
+├── docker-compose.deploy.yml ← GHCR 이미지를 받아 실행 (시놀로지 배포용)
+├── .env.example        ← 배포 설정 예시 (.env로 복사해 사용, git 제외)
 ├── .dockerignore
 └── .streamlit/
     └── config.toml     ← 서버/헤드리스 설정
@@ -117,7 +120,13 @@ python3 run.py
 docker compose up -d --build
 ```
 - 접속: `http://<호스트IP>:8501`
-- 다운로드 결과: 프로젝트 폴더의 `./downloads` 에 저장됨 (컨테이너 `/downloads`와 매핑)
+- 다운로드 결과: 기본은 프로젝트 폴더의 `./downloads` (컨테이너 `/downloads`와 매핑)
+- 저장 위치 변경: `.env.example`을 `.env`로 복사하고 `DOWNLOAD_PATH`를 원하는 호스트 경로로 지정
+  ```bash
+  cp .env.example .env
+  # .env →  DOWNLOAD_PATH=/volume1/공유폴더/yank
+  ```
+  `.env`는 개인 설정이라 git에 올라가지 않습니다.
 
 ### 2) docker 명령으로 직접
 ```bash
@@ -134,20 +143,24 @@ docker run -d --name yank \
 1. 이 폴더를 NAS에 업로드 (예: `/volume1/docker/yank`)
 2. Container Manager → **프로젝트 생성** → 경로를 위 폴더로 지정 → `docker-compose.yml` 인식
 3. 빌드/실행 후 `http://<NAS-IP>:8501` 접속
-4. 다운로드 폴더는 `docker-compose.yml`의 volume을 NAS 공유폴더로 바꾸면 됩니다.
-   예: `- /volume1/Downloads:/downloads`
+4. 다운로드 폴더는 같은 폴더의 `.env`에 NAS 공유폴더 경로를 적으면 됩니다.
+   예: `DOWNLOAD_PATH=/volume1/공유폴더/yank`
+   - 대상 폴더는 File Station에서 미리 만들어 두세요 (없으면 Docker가 root 소유로 생성).
+   - Container Manager 프로젝트가 `.env`를 읽지 않으면, NAS에 둔 compose 파일의 volume 줄에 경로를 직접 적어도 됩니다.
 
 ### 컨테이너 환경 참고사항
 - **저장 폴더 경로**는 앱 화면에서 반드시 `/downloads`(또는 매핑한 컨테이너 내부 경로)로 입력하세요.
   호스트의 `C:\...` 나 `/Users/...` 경로는 컨테이너 안에서 보이지 않습니다.
 - **"📂 폴더 열기" 버튼**은 데스크톱 전용 기능이라 서버/컨테이너 모드에서는 동작하지 않습니다.
-  매핑한 호스트 폴더(`./downloads`)에서 직접 결과물을 확인하세요.
+  매핑한 호스트 폴더(`DOWNLOAD_PATH`, 기본 `./downloads`)에서 직접 결과물을 확인하세요.
+- **"📋 붙여넣기" 버튼**도 서버의 클립보드를 읽기 때문에 컨테이너에서는 동작하지 않습니다. 주소를 직접 붙여넣으세요.
 - **포트 변경**: `docker-compose.yml`의 `"8501:8501"`에서 앞 숫자(호스트 포트)만 바꾸면 됩니다.
 
 ### 환경변수
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `DOWNLOAD_DIR` | `/downloads` | 앱의 기본 저장 폴더 경로 |
+| `DOWNLOAD_DIR` | `/downloads` | 앱의 기본 저장 폴더 경로 (컨테이너 내부) |
+| `DOWNLOAD_PATH` | `./downloads` | `/downloads`에 매핑할 호스트 경로 (`.env`에 지정, compose 전용) |
 
 ---
 
@@ -155,13 +168,16 @@ docker run -d --name yank \
 
 `main` 브랜치에 push하면 GitHub Actions가 이미지를 빌드해
 **GHCR(GitHub Container Registry)** 에 자동으로 올립니다:
-`ghcr.io/n8ki3/yank:latest`
+`ghcr.io/n8ki3s/yank:latest`
 
-이후 시놀로지/서버에는 **`docker-compose.deploy.yml` 하나만** 두면 됩니다.
+이후 시놀로지/서버에는 **`docker-compose.deploy.yml`과 `.env`** 만 두면 됩니다.
 
 ```bash
 docker compose -f docker-compose.deploy.yml up -d
 ```
+
+- 이미지를 빌드할 때마다 yt-dlp를 최신 버전으로 갱신합니다. 유튜브 쪽 변경으로 다운로드가 막히면
+  코드 변경 없이 Actions 탭에서 워크플로를 **Run workflow**로 다시 돌린 뒤 위 명령으로 새 이미지를 받으면 됩니다.
 
 ### 최초 1회 설정 (GHCR 패키지 공개)
 1. GitHub 레포 push → Actions 탭에서 빌드 성공 확인
@@ -175,6 +191,6 @@ docker run -d --name yank \
   -p 8501:8501 \
   -v "$(pwd)/downloads:/downloads" \
   --restart unless-stopped \
-  ghcr.io/n8ki3/yank:latest
+  ghcr.io/n8ki3s/yank:latest
 ```
 

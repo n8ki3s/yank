@@ -8,7 +8,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}   # n8ki3/yank
+  IMAGE_NAME: ${{ github.repository }}   # n8ki3s/yank
 
 jobs:
   build-and-push:
