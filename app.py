@@ -6,6 +6,8 @@ import shutil
 import platform
 import subprocess
 import re
+import threading
+from contextlib import contextmanager
 
 try:
     import pyperclip
@@ -15,6 +17,26 @@ except Exception:
 # ──────── 플랫폼 유틸 ────────
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
+
+
+def detect_server_mode():
+    """앱이 사용자 PC가 아닌 서버(Docker 등)에서 도는지 판단한다.
+    서버 모드에선 '폴더 열기'(서버에서 탐색기 실행)와 '붙여넣기'(서버 클립보드 읽기)가 의미가 없다.
+    YANK_SERVER_MODE=1/0 환경변수로 강제할 수 있다."""
+    forced = os.environ.get("YANK_SERVER_MODE", "").strip().lower()
+    if forced in ("1", "true", "yes", "on"):
+        return True
+    if forced in ("0", "false", "no", "off"):
+        return False
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return True
+    # 화면이 없는 Linux (헤드리스 서버)
+    if platform.system() == "Linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return True
+    return False
+
+
+SERVER_MODE = detect_server_mode()
 
 
 def subprocess_flags():
@@ -33,6 +55,8 @@ if 'is_processing' not in st.session_state: st.session_state.is_processing = Fal
 # 실행할 작업 종류: None | "download" | "cut" | "mp3"
 # (Streamlit은 모든 탭 코드를 매번 실행하므로, is_processing만으로는 어떤 탭의 작업인지 구분할 수 없다)
 if 'job' not in st.session_state: st.session_state.job = None
+# 같은 세션에서 작업이 겹쳐 실행되지 않게 하는 잠금 (job_guard 참고)
+if '_job_lock' not in st.session_state: st.session_state._job_lock = threading.Lock()
 if 'cut_result' not in st.session_state: st.session_state.cut_result = None
 if 'dl_result' not in st.session_state: st.session_state.dl_result = None
 if 'mp3_result' not in st.session_state: st.session_state.mp3_result = None
@@ -70,6 +94,126 @@ def get_ffprobe_path():
     if found:
         return found
     return 'ffprobe'
+
+
+def probe_duration(path):
+    """ffprobe로 미디어 길이(초)를 읽는다. 실패하면 0."""
+    try:
+        out = subprocess.run(
+            [get_ffprobe_path(), '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'default=nw=1:nk=1', path],
+            capture_output=True, text=True, **subprocess_flags()
+        )
+        return float((out.stdout or "0").strip() or 0)
+    except Exception:
+        return 0.0
+
+
+def _remove_quietly(path):
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+@contextmanager
+def job_guard(name):
+    """같은 세션에서 작업이 겹쳐 실행되지 않게 한다. with 블록 값은 '이 작업을 계속 진행할지'.
+
+    작업 도중 재실행(R 키, 메뉴의 Rerun 등)이 일어나면 Streamlit은 이전 실행이 실제로 멈추기 전에
+    새 실행을 시작한다(이전 실행은 다음 화면 갱신 때 멈춤). 그대로 두면 같은 다운로드·변환이 동시에 돌며
+    같은 파일을 써서 깨진다. 그래서 이전 실행이 잠금을 풀 때까지 기다렸다가, 작업이 아직 남아 있으면
+    이어서 진행한다 (다운로드는 받던 지점부터 이어 받는다)."""
+    lock = st.session_state._job_lock
+    acquired_now = lock.acquire(blocking=False)
+    notice = None
+    if not acquired_now:
+        notice = st.empty()
+        notice.info("⏳ 이전 실행이 멈추기를 기다리는 중... 잠시 후 이어서 진행합니다.")
+        lock.acquire()
+    try:
+        if notice is not None:
+            notice.empty()
+        yield st.session_state.get('job') == name
+    finally:
+        lock.release()
+
+
+def run_ffmpeg_with_progress(cmd, duration, on_progress):
+    """ffmpeg를 실행하며 진행률(0~1)을 on_progress로 알린다.
+    cmd는 [ffmpeg, ...인자..., 출력파일] 형태. duration(초)을 모르면(0) 진행률 없이 실행만 한다.
+    실패하면 ffmpeg 오류 메시지 마지막 줄을 담아 RuntimeError를 던진다."""
+    import tempfile
+    full = [cmd[0], '-progress', 'pipe:1', '-nostats', '-loglevel', 'error'] + list(cmd[1:])
+    # stderr를 파이프로 받으면 버퍼가 차서 멈출 수 있으므로 임시 파일로 받는다
+    out_path = cmd[-1]
+    with tempfile.TemporaryFile(mode='w+', encoding='utf-8', errors='replace') as errf:
+        proc = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=errf,
+                                text=True, encoding='utf-8', errors='replace', **subprocess_flags())
+        try:
+            for line in proc.stdout:
+                # out_time_us / out_time_ms 모두 마이크로초 단위 (ffmpeg 관례)
+                if duration > 0 and line.startswith(('out_time_us=', 'out_time_ms=')):
+                    try:
+                        sec = int(line.strip().split('=', 1)[1]) / 1_000_000
+                    except ValueError:
+                        continue   # 시작 직후의 'N/A'
+                    on_progress(min(max(sec / duration, 0.0), 1.0))
+            proc.wait()
+        except BaseException:
+            # 새로고침·창 닫기·재실행 등으로 작업이 중단되면 ffmpeg도 함께 멈추고 만들다 만 파일을 지운다.
+            # (남겨 두면 백그라운드에서 계속 돌며, 다시 실행한 작업과 같은 파일을 동시에 쓴다)
+            proc.kill()
+            proc.wait()
+            _remove_quietly(out_path)
+            raise
+        if proc.returncode != 0:
+            _remove_quietly(out_path)
+            errf.seek(0)
+            err_lines = [l.strip() for l in errf.read().splitlines() if l.strip()]
+            if err_lines:
+                # 마지막 줄은 'Error opening output files' 같은 요약인 경우가 많아 원인이 담긴 앞줄도 함께 보여준다
+                raise RuntimeError("ffmpeg 실패: " + " / ".join(err_lines[-3:]))
+            code = proc.returncode
+            if code > 2**31:   # Windows는 음수 종료 코드를 부호 없는 32비트로 돌려준다
+                code -= 2**32
+            raise RuntimeError(f"ffmpeg 실패 (종료 코드 {code})")
+    on_progress(1.0)
+
+
+def make_throttled(fn, min_interval=0.25):
+    """진행률 갱신이 너무 잦으면 화면 전송이 밀리므로, 일정 간격으로만 fn을 호출한다 (100%는 항상 반영)."""
+    import time
+    last = [0.0]
+    def wrapper(frac, *args, **kwargs):
+        now = time.monotonic()
+        if frac >= 1.0 or now - last[0] >= min_interval:
+            last[0] = now
+            fn(frac, *args, **kwargs)
+    return wrapper
+
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f"{n:.1f}{unit}" if unit != 'B' else f"{int(n)}B"
+        n /= 1024
+
+
+def iter_downloaded_files(info):
+    """yt-dlp extract_info 결과에서 실제로 저장된 최종 파일 경로와 해당 영상 정보를 뽑는다 (재생목록 포함)."""
+    if not info:
+        return
+    if info.get('entries') is not None:
+        for entry in info['entries'] or []:
+            yield from iter_downloaded_files(entry)
+        return
+    for rd in info.get('requested_downloads') or []:
+        path = rd.get('filepath') or rd.get('_filename')
+        if path and os.path.exists(path):
+            yield path, info
 
 
 def read_url_from_file(path):
@@ -177,6 +321,197 @@ def fetch_chapters(url):
         lines.append(f"{sec_to_ts(start)} {title}".rstrip())
     return "\n".join(lines) if lines else None
 
+
+# 다운로드와 같은 클라이언트로 조회해야 다운로드가 되는 영상이면 미리보기도 된다
+YT_EXTRACTOR_ARGS = {'youtube': {'player_client': ['visionos']}}
+
+
+PREVIEW_PLAYLIST_LIMIT = 100   # 미리보기에서 재생목록은 이 개수까지만 센다 (큰 목록에서 화면이 멈추지 않게)
+
+# 탭(/videos, /shorts 등) 없이 채널 자체를 가리키는 주소: 채널의 모든 탭을 훑느라 조회가 20초 이상 걸린다
+CHANNEL_ROOT_RE = re.compile(
+    r'^(?:https?://)?(?:www\.|m\.)?youtube\.com/(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+|user/[^/?#]+)/?(?:[?#].*)?$',
+    re.IGNORECASE,
+)
+
+
+def playlist_ref(url):
+    """주소가 재생목록과 관련 있는지 판별한다.
+    반환: ('video_in_playlist' | 'playlist' | None, 재생목록ID)
+      - video_in_playlist: 영상 주소에 재생목록이 붙은 경우 (watch?v=..&list=.., youtu.be/ID?list=..)
+      - playlist: 재생목록 자체 (playlist?list=..)
+    자동 생성 믹스(list=RD..)는 yt-dlp가 어차피 영상 하나만 받으므로 None으로 취급한다."""
+    from urllib.parse import urlparse, parse_qs
+    full = url if re.match(r'^https?://', url, re.IGNORECASE) else 'https://' + url
+    try:
+        parsed = urlparse(full)
+    except ValueError:
+        return None, None
+    host = (parsed.hostname or '').lower()
+    if not (host == 'youtu.be' or host == 'youtube.com' or host.endswith('.youtube.com')):
+        return None, None
+    list_id = (parse_qs(parsed.query).get('list') or [''])[0]
+    # RD(믹스)·UL(업로드 자동 목록)은 자동 생성 목록이라 영상 하나만 받는 게 맞다 (UL은 전체 조회 자체가 안 됨)
+    if not list_id or list_id.upper().startswith(('RD', 'UL')):
+        return None, None
+    # /shorts/ID?list=, /live/ID?list= 는 yt-dlp가 noplaylist와 상관없이 재생목록 전체로 처리하므로
+    # '영상'으로 보지 않는다 (→ 'playlist': 체크박스 없이 전체 다운로드 경고)
+    has_video = (
+        bool(parse_qs(parsed.query).get('v'))
+        or (host == 'youtu.be' and parsed.path.strip('/') != '')
+    )
+    return ('video_in_playlist' if has_video else 'playlist'), list_id
+
+
+def download_whole_playlist(url):
+    """다운로드할 때 재생목록 전체를 받을지. 재생목록에 포함된 영상 주소는 체크박스를 켰을 때만 전체를 받는다.
+    (재생목록 자체 주소는 yt-dlp가 noplaylist와 상관없이 전체를 받는다)"""
+    kind, _ = playlist_ref(url)
+    return kind == 'video_in_playlist' and bool(st.session_state.get('dl_whole_playlist'))
+
+
+@st.cache_data(ttl=600, max_entries=50, show_spinner=False)
+def fetch_video_info(url, noplaylist=False):
+    """주소의 제목/채널/길이/썸네일을 조회한다 (다운로드 없음).
+    성공한 결과만 10분간 캐시한다. 실패하면 예외를 던지므로 캐시되지 않는다 (실패 기억은 render_video_preview에서)."""
+    ydl_opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'skip_download': True,
+        'nocheckcertificate': True,
+        'noplaylist': noplaylist,        # 다운로드와 같은 기준으로 조회해야 미리보기가 실제 다운로드와 일치
+        'extract_flat': 'in_playlist',   # 재생목록이면 각 영상은 조회하지 않고 목록만
+        'playlistend': PREVIEW_PLAYLIST_LIMIT,
+        'extractor_args': YT_EXTRACTOR_ARGS,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if not info:
+        raise ValueError("영상 정보를 찾을 수 없습니다.")
+
+    thumb = info.get('thumbnail')
+    if not thumb and info.get('thumbnails'):
+        thumb = (info['thumbnails'][-1] or {}).get('url')
+    result = {
+        'title': info.get('title') or "(제목 없음)",
+        'uploader': info.get('uploader') or info.get('channel') or "",
+        'duration': info.get('duration'),
+        'thumbnail': thumb,
+        'is_playlist': info.get('_type') == 'playlist',
+        'count': None,
+        'count_capped': False,
+    }
+    if result['is_playlist']:
+        entries = info.get('entries') or []
+        n = len(entries) if isinstance(entries, list) else 0
+        total = info.get('playlist_count')
+        if total:
+            result['count'] = max(total, n)
+        elif n >= PREVIEW_PLAYLIST_LIMIT:
+            result['count'], result['count_capped'] = PREVIEW_PLAYLIST_LIMIT, True
+        else:
+            result['count'] = n or None
+    return result
+
+
+def md_escape(text):
+    """st.markdown/caption에서 특수문자(*, _, $, [ 등)가 서식·수식으로 해석되지 않게 이스케이프."""
+    return re.sub(r'([\\`*_{}\[\]()#+\-.!|<>~$])', r'\\\1', text)
+
+
+def looks_like_video_ref(text):
+    """다운로드가 받아들이는 입력인지 대략 판단: http(s) 주소, 스킴 없는 유튜브 주소, 11자리 영상 ID."""
+    return bool(
+        re.match(r'^https?://', text, re.IGNORECASE)
+        or re.match(r'^(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/', text, re.IGNORECASE)
+        or re.fullmatch(r'[\w-]{11}', text)
+    )
+
+
+def render_video_preview(url):
+    """다운로드 탭: 입력한 주소의 영상 정보를 카드로 보여준다."""
+    if not looks_like_video_ref(url):
+        st.warning("주소 형식이 아닙니다. 붙여넣은 내용을 확인하세요.")
+        return
+    if CHANNEL_ROOT_RE.match(url):
+        st.warning(
+            "⚠️ 채널 주소입니다. 이대로 받으면 채널의 **모든 영상(동영상·라이브·쇼츠)** 이 다운로드됩니다. "
+            "영상 하나만 받으려면 영상 주소를 붙여넣으세요."
+        )
+        return
+    kind, _list_id = playlist_ref(url)
+    whole = download_whole_playlist(url)
+    noplaylist = not whole
+    lookup_key = (url, noplaylist)
+
+    # 실패한 조회는 기억해 두고, 주소가 바뀌거나 '다시 확인'을 누를 때만 다시 조회한다
+    # (그러지 않으면 다른 버튼을 누를 때마다 실패 조회가 반복되어 화면이 멈춘다)
+    fail = st.session_state.get('preview_fail')
+    if fail and fail[0] == lookup_key:
+        vinfo, err = None, fail[1]
+    else:
+        with st.spinner("영상 정보 확인 중..."):
+            try:
+                vinfo, err = fetch_video_info(url, noplaylist), None
+            except Exception as e:
+                lines = str(e).replace("ERROR: ", "").strip().splitlines()
+                vinfo, err = None, (lines[0] if lines else "알 수 없는 오류")
+                st.session_state.preview_fail = (lookup_key, err)
+
+    if err:
+        col_w, col_r = st.columns([5, 1])
+        with col_w:
+            st.warning(f"영상 정보를 가져오지 못했습니다: {md_escape(err)}")
+        with col_r:
+            st.button("🔄 다시 확인", key="preview_retry", use_container_width=True,
+                      on_click=lambda: st.session_state.pop('preview_fail', None))
+    else:
+        render_video_card(vinfo, kind, whole)
+
+    if kind == 'video_in_playlist':
+        render_playlist_checkbox(disabled=False)
+
+
+def render_playlist_checkbox(disabled):
+    """'재생목록 전체 받기' 체크박스. 작업 중에도 (비활성으로) 그려야 한다:
+    한 번이라도 안 그려지면 Streamlit이 위젯 상태를 지워서 작업이 끝난 뒤 체크가 풀린다."""
+    st.checkbox(
+        "📃 재생목록 전체 받기",
+        key="dl_whole_playlist",
+        disabled=disabled,
+        help="끄면 붙여넣은 영상 하나만 받습니다. 켜면 이 영상이 속한 재생목록의 모든 영상을 받습니다.",
+    )
+
+
+def render_video_card(vinfo, kind, whole):
+    with st.container(border=True):
+        col_img, col_txt = st.columns([1, 4])
+        with col_img:
+            if vinfo['thumbnail']:
+                st.image(vinfo['thumbnail'], width=160)
+        with col_txt:
+            st.markdown(f"**{md_escape(vinfo['title'])}**")
+            meta = []
+            if vinfo['is_playlist']:
+                if vinfo['count']:
+                    suffix = "개 이상" if vinfo['count_capped'] else "개"
+                    meta.append(f"📃 재생목록 · 영상 {vinfo['count']}{suffix}")
+                else:
+                    meta.append("📃 재생목록")
+            if vinfo['uploader']:
+                meta.append(f"👤 {md_escape(vinfo['uploader'])}")
+            if vinfo['duration']:
+                meta.append(f"⏱️ {sec_to_ts(vinfo['duration'])}")
+            if meta:
+                st.caption("  ·  ".join(meta))
+            if vinfo['is_playlist']:
+                if whole:
+                    st.caption("⚠️ '재생목록 전체 받기'를 켜서 목록의 영상이 모두 다운로드됩니다.")
+                else:
+                    st.caption("⚠️ 재생목록 주소라서 목록의 영상이 모두 다운로드됩니다.")
+            elif kind == 'video_in_playlist':
+                st.caption("📃 재생목록에 포함된 영상입니다. 이 영상 하나만 받습니다.")
+
 # ──────── 콜백 ────────
 def load_chapters_callback():
     """챕터 가져오기 버튼 콜백: URL에서 챕터를 읽어 타임스탬프 칸을 채운다."""
@@ -218,12 +553,38 @@ with tab1:
             st.toast("다운로드 실패", icon="⚠️")
         st.session_state.dl_result = None
 
-    col_input, col_btn = st.columns([5, 1])
-    with col_input:
-        url = st.text_input("유튜브 주소", key="url_input", disabled=st.session_state.is_processing)
-    with col_btn:
-        st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-        st.button("📋 붙여넣기", on_click=paste_to_url, use_container_width=True, disabled=st.session_state.is_processing)
+    if SERVER_MODE:
+        # 서버에선 '붙여넣기' 버튼이 서버의 클립보드를 읽으므로 숨기고, 입력칸에서 직접 붙여넣게 한다
+        url = st.text_input(
+            "유튜브 주소",
+            key="url_input",
+            disabled=st.session_state.is_processing,
+            placeholder="주소를 Ctrl+V(⌘+V)로 붙여넣고 Enter",
+        )
+    else:
+        col_input, col_btn = st.columns([5, 1])
+        with col_input:
+            url = st.text_input(
+                "유튜브 주소",
+                key="url_input",
+                disabled=st.session_state.is_processing,
+                placeholder="주소를 붙여넣고 Enter",
+            )
+        with col_btn:
+            st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
+            st.button("📋 붙여넣기", on_click=paste_to_url, use_container_width=True, disabled=st.session_state.is_processing)
+
+    # 주소가 바뀌면 '재생목록 전체 받기'를 끈다 (이전 주소에서 켜 둔 체크로 목록 전체를 받는 실수 방지)
+    url_clean = (url or "").strip()
+    if st.session_state.get('preview_url') != url_clean:
+        st.session_state.preview_url = url_clean
+        st.session_state.dl_whole_playlist = False
+
+    # 붙여넣은 주소가 맞는지 확인할 수 있게 제목/채널/길이 미리보기 (다운로드 중엔 생략)
+    if url_clean and not st.session_state.is_processing:
+        render_video_preview(url_clean)
+    elif url_clean and playlist_ref(url_clean)[0] == 'video_in_playlist':
+        render_playlist_checkbox(disabled=True)
 
     default_dir = os.environ.get("DOWNLOAD_DIR") or os.path.join(os.path.expanduser("~"), "Downloads")
     save_path = st.text_input("저장 폴더", value=default_dir, disabled=st.session_state.is_processing)
@@ -249,92 +610,23 @@ with tab1:
             if not url:
                 st.warning("주소를 입력하세요.")
             else:
+                # 체크박스는 다운로드 중엔 화면에 없어 값이 사라지므로, 누른 시점의 선택을 따로 저장한다
+                st.session_state.dl_noplaylist = not download_whole_playlist(url.strip())
                 st.session_state.job = "download"
                 st.session_state.is_processing = True
                 st.rerun()
 
-    # 실제 다운로드 실행
-    if st.session_state.job == "download":
-        ffmpeg_path = get_ffmpeg_path()
-        status = st.empty()
-        pbar = st.progress(0)
-
-        try:
-            if not url:
-                raise ValueError("유튜브 주소가 비어 있습니다.")
-
-            def progress_hook(d):
-                if d['status'] == 'downloading':
-                    try:
-                        total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
-                        downloaded = d.get('downloaded_bytes', 0)
-                        if total > 0:
-                            p = downloaded / total
-                            pbar.progress(min(p, 1.0))
-                    except: pass
-                    status.info(f"📥 다운로드 중... (다른 버튼 금지)")
-                elif d['status'] == 'finished':
-                    status.info("✅ 다운로드 완료! 변환 대기 중...")
-
-            ydl_opts = {
-                'outtmpl': os.path.join(save_path, '%(title)s.%(ext)s'),
-                'progress_hooks': [progress_hook],
-                'nocheckcertificate': True,
-                'ffmpeg_location': ffmpeg_path,
-                'merge_output_format': 'mp4',
-                'continuedl': True,
-                'overwrites': True,
-                'postprocessors': [{'key': 'FFmpegMetadata', 'add_metadata': True}],
-                # android_vr: 대용량 다운로드 중 403 / web, ios, tv, tv_downgraded: "page needs to be reloaded" 버그 있어 제외
-                # tv_embedded는 실재하지 않는 client명(오타)이라 조용히 무시되고 android만 적용되어 최고화질이 360p로 떨어지던 문제 수정
-                'extractor_args': {'youtube': {'player_client': ['visionos']}},
-            }
-            
-            if "최고화질" in quality:
-                ydl_opts['format'] = 'bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-            elif "1080p" in quality:
-                ydl_opts['format'] = 'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080]/best'
-            elif "720p" in quality:
-                ydl_opts['format'] = 'bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best'
-            elif "MP3" in quality:
-                ydl_opts['format'] = 'bestaudio'
-                ydl_opts['postprocessors'] = [{'key': 'FFmpegExtractAudio','preferredcodec': 'mp3','preferredquality': '192'}]
-
-            status.info("🚀 작업 시작...")
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                filename = ydl.prepare_filename(info)
-                final_filename = os.path.splitext(filename)[0] + ".mp4"
-            
-            if force_safe and "MP3" not in quality:
-                status.info("🛡️ 안전 모드: 재인코딩 중... (절대 끄지 마세요)")
-                temp_name = final_filename.replace(".mp4", "_temp_enc.mp4")
-                if os.path.exists(temp_name): os.remove(temp_name)
-                    
-                cmd = [
-                    ffmpeg_path, '-y', '-i', final_filename, 
-                    '-map_metadata', '0',
-                    '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
-                    '-c:a', 'aac', '-b:a', '192k', temp_name
-                ]
-                subprocess.run(cmd, check=True, **subprocess_flags())
-                os.replace(temp_name, final_filename)
-
-            pbar.progress(100)
-            st.session_state.dl_result = ("success", f"🎉 다운로드 완료! → {save_path}")
-            st.session_state.last_save_path = save_path
-            
-        except Exception as e:
-            st.session_state.dl_result = ("error", f"오류: {e}")
-        finally:
-            st.session_state.is_processing = False
-            st.session_state.job = None
-            st.rerun()
+    # 다운로드 진행률이 표시될 자리. 실제 작업은 두 탭을 모두 그린 뒤 파일 맨 끝에서 실행한다.
+    dl_slot = st.container()
 
     with col_open:
         target = st.session_state.last_save_path if st.session_state.last_save_path else save_path
+        if SERVER_MODE:
+            # 서버에선 탐색기를 띄울 수 없으므로(사용자 PC가 아니라 서버에서 실행됨) 저장 위치만 알려준다
+            st.markdown(f"📁 저장 위치: `{target.replace('`', '')}`")
+            st.caption("서버(Docker)에서 실행 중이라 폴더를 직접 열 수 없습니다. NAS의 연결된 폴더(File Station 등)에서 확인하세요.")
         # 작업 중엔 비활성화
-        if st.button("📂 폴더 열기", use_container_width=True, disabled=st.session_state.is_processing):
+        elif st.button("📂 폴더 열기", use_container_width=True, disabled=st.session_state.is_processing):
             open_folder(target)
 
 # ──────── [탭2] 자르기 ────────
@@ -502,7 +794,177 @@ with tab2:
             st.session_state.is_processing = True
             st.rerun()
 
-    if st.session_state.job == "mp3":
+    # MP3 변환·자르기 진행률이 표시될 자리. 실제 작업은 파일 맨 끝에서 실행한다.
+    tab2_slot = st.container()
+
+
+# ──────── 작업 실행 ────────
+# 두 탭의 위젯을 모두 (작업 중이면 비활성으로) 다시 그린 뒤에 실행한다.
+# 탭 코드 중간에서 실행하면 아직 다시 그려지지 않은 다른 탭에 이전 화면의 "활성" 위젯이 남는데,
+# 작업 도중 그걸 누르면 Streamlit이 새 실행을 시작해 같은 작업이 겹쳐 돌면서 파일이 깨질 수 있다.
+if st.session_state.job == "download":
+    with dl_slot, job_guard("download") as proceed:
+        if not proceed:
+            st.rerun()   # 이전 실행이 이미 작업을 끝냈으면 결과를 보여주러 다시 그린다
+        ffmpeg_path = get_ffmpeg_path()
+        status = st.empty()
+        pbar = st.progress(0)
+
+        try:
+            if not url:
+                raise ValueError("유튜브 주소가 비어 있습니다.")
+
+            def item_prefix(info_dict):
+                """재생목록이면 '[3/10] ' 같은 접두어."""
+                idx = info_dict.get('playlist_index')
+                n = info_dict.get('n_entries') or info_dict.get('playlist_count')
+                return f"[{idx}/{n}] " if idx and n else (f"[{idx}] " if idx else "")
+
+            def show_download(frac, d):
+                info_dict = d.get('info_dict') or {}
+                kind = "🔊 오디오" if info_dict.get('vcodec') == 'none' else "🎬 영상"
+                if info_dict.get('vcodec') == 'none' and info_dict.get('acodec') == 'none':
+                    kind = "📥 파일"
+                parts = [f"{item_prefix(info_dict)}{kind} 받는 중 {frac * 100:.1f}%"]
+                total = d.get('total_bytes') or d.get('total_bytes_estimate')
+                if total:
+                    parts.append(f"{fmt_bytes(d.get('downloaded_bytes'))} / {fmt_bytes(total)}")
+                if d.get('speed'):
+                    parts.append(f"{fmt_bytes(d['speed'])}/s")
+                if d.get('eta') is not None:
+                    parts.append(f"남은 시간 {sec_to_ts(d['eta'])}")
+                pbar.progress(frac, text="  ·  ".join(parts))
+
+            show_download_throttled = make_throttled(show_download)
+
+            def progress_hook(d):
+                if d['status'] == 'downloading':
+                    total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+                    downloaded = d.get('downloaded_bytes') or 0
+                    frac = min(downloaded / total, 1.0) if total > 0 else 0.0
+                    # 100%는 'finished'에서 표시하므로 여기선 99.9%까지만
+                    show_download_throttled(min(frac, 0.999), d)
+                    status.info("📥 다운로드 중... (다른 버튼 금지)")
+                elif d['status'] == 'finished':
+                    show_download(1.0, d)
+
+            # yt-dlp 후처리(합치기·메타데이터)는 내부 진행률을 주지 않으므로 단계 이름만 보여준다
+            PP_LABELS = {
+                'Merger': "🔗 영상과 오디오를 합치는 중...",
+                'Metadata': "🏷️ 메타데이터(원본 주소) 기록 중...",
+            }
+
+            def pp_hook(d):
+                label = PP_LABELS.get(d.get('postprocessor'))
+                if label and d.get('status') == 'started':
+                    prefix = item_prefix(d.get('info_dict') or {})
+                    status.info(f"{prefix}{label} (단계별 진행률은 표시되지 않습니다. 큰 파일은 수십 초 걸릴 수 있어요)")
+
+            ydl_opts = {
+                'outtmpl': os.path.join(save_path, '%(title)s.%(ext)s'),
+                'progress_hooks': [progress_hook],
+                'postprocessor_hooks': [pp_hook],
+                'nocheckcertificate': True,
+                'ffmpeg_location': ffmpeg_path,
+                'merge_output_format': 'mp4',
+                'continuedl': True,
+                # 재생목록에 포함된 영상 주소(watch?v=..&list=..)는 기본적으로 그 영상 하나만 받는다
+                'noplaylist': st.session_state.get('dl_noplaylist', True),
+                'overwrites': True,
+                'postprocessors': [{'key': 'FFmpegMetadata', 'add_metadata': True}],
+                # android_vr: 대용량 다운로드 중 403 / web, ios, tv, tv_downgraded: "page needs to be reloaded" 버그 있어 제외
+                # tv_embedded는 실재하지 않는 client명(오타)이라 조용히 무시되고 android만 적용되어 최고화질이 360p로 떨어지던 문제 수정
+                'extractor_args': {'youtube': {'player_client': ['visionos']}},
+            }
+            
+            if "최고화질" in quality:
+                ydl_opts['format'] = 'bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+            elif "1080p" in quality:
+                ydl_opts['format'] = 'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080]/best'
+            elif "720p" in quality:
+                ydl_opts['format'] = 'bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best'
+            elif "MP3" in quality:
+                # MP3 변환은 yt-dlp(FFmpegExtractAudio)에 맡기면 진행률을 알 수 없어서,
+                # 원본 오디오만 받은 뒤 아래에서 직접 ffmpeg로 변환한다. 메타데이터는 MP3 태그로 이어진다.
+                ydl_opts['format'] = 'bestaudio'
+
+            status.info("🚀 작업 시작...")
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            files = list(iter_downloaded_files(info))
+            if not files and ("MP3" in quality or force_safe):
+                raise RuntimeError("다운로드된 파일을 찾지 못해 변환을 진행할 수 없습니다.")
+
+            def convert_all(label, make_cmd, finalize, targets):
+                """받은 파일마다 ffmpeg 변환을 돌리며 '라벨 (i/n) 42%'로 진행률을 표시한다."""
+                n = len(targets)
+                for i, (path, vinfo) in enumerate(targets):
+                    step = f" ({i + 1}/{n})" if n > 1 else ""
+                    name = os.path.basename(path)
+                    status.info(f"{label}{step}: {md_escape(name)} (절대 끄지 마세요)")
+                    dur = vinfo.get('duration') or probe_duration(path)
+                    cmd, out_path = make_cmd(path)
+                    update = make_throttled(
+                        lambda frac: pbar.progress(
+                            frac,
+                            text=f"{label}{step} {frac * 100:.0f}%" if dur else f"{label}{step} (길이를 몰라 진행률 표시 불가)",
+                        )
+                    )
+                    update(0.0)
+                    run_ffmpeg_with_progress(cmd, dur, update)
+                    finalize(path, out_path)
+
+            if "MP3" in quality:
+                def mp3_cmd(path):
+                    out_path = os.path.splitext(path)[0] + ".mp3"
+                    if os.path.abspath(out_path) == os.path.abspath(path):
+                        out_path = os.path.splitext(path)[0] + "_audio.mp3"
+                    return [ffmpeg_path, '-y', '-i', path, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', out_path], out_path
+
+                def mp3_finalize(src, out_path):
+                    if os.path.abspath(src) != os.path.abspath(out_path) and os.path.exists(src):
+                        os.remove(src)   # 변환 전 원본 오디오(webm/m4a)는 지운다 (기존 동작과 동일)
+
+                # 이미 MP3로 받아진 파일(유튜브 외 사이트)은 다시 인코딩하지 않고 그대로 둔다
+                to_convert = [(p, v) for p, v in files if not p.lower().endswith(".mp3")]
+                convert_all("🎵 MP3 변환", mp3_cmd, mp3_finalize, to_convert)
+
+            elif force_safe:
+                def safe_cmd(path):
+                    base, _ext = os.path.splitext(path)
+                    temp_name = base + "_temp_enc.mp4"
+                    if os.path.exists(temp_name):
+                        os.remove(temp_name)
+                    return [
+                        ffmpeg_path, '-y', '-i', path,
+                        '-map_metadata', '0',
+                        '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
+                        '-c:a', 'aac', '-b:a', '192k', temp_name,
+                    ], temp_name
+
+                def safe_finalize(src, temp_name):
+                    final_name = os.path.splitext(src)[0] + ".mp4"
+                    os.replace(temp_name, final_name)
+                    if os.path.abspath(final_name) != os.path.abspath(src) and os.path.exists(src):
+                        os.remove(src)
+
+                convert_all("🛡️ 안전 모드 재인코딩", safe_cmd, safe_finalize, files)
+
+            pbar.progress(1.0, text="완료")
+            st.session_state.dl_result = ("success", f"🎉 다운로드 완료! → {save_path}")
+            st.session_state.last_save_path = save_path
+            
+        except Exception as e:
+            st.session_state.dl_result = ("error", f"오류: {e}")
+        finally:
+            st.session_state.is_processing = False
+            st.session_state.job = None
+            st.rerun()
+
+if st.session_state.job == "mp3":
+    with tab2_slot, job_guard("mp3") as proceed:
+        if not proceed:
+            st.rerun()   # 이전 실행이 이미 작업을 끝냈으면 결과를 보여주러 다시 그린다
         ffmpeg_exe = get_ffmpeg_path()
         src = st.session_state.mp3_target
         status = st.empty()
@@ -512,25 +974,15 @@ with tab2:
             if not src or not os.path.exists(src):
                 raise FileNotFoundError(f"파일을 찾을 수 없습니다: {src}")
             out = os.path.splitext(src)[0] + ".mp3"
-            probe = subprocess.run(
-                [get_ffprobe_path(), '-v', 'error', '-show_entries', 'format=duration',
-                 '-of', 'default=nw=1:nk=1', src],
-                capture_output=True, text=True, **subprocess_flags()
-            )
-            total_dur = float((probe.stdout or "0").strip() or 0)
+            if os.path.abspath(out) == os.path.abspath(src):
+                raise ValueError("이미 MP3 파일입니다.")
+            total_dur = probe_duration(src)
+            cmd = [ffmpeg_exe, '-y', '-i', src, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', out]
+            run_ffmpeg_with_progress(cmd, total_dur, make_throttled(
+                lambda frac: pbar.progress(frac, text=f"🎵 MP3 변환 {frac * 100:.0f}%")
+            ))
 
-            cmd = [ffmpeg_exe, '-y', '-i', src, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k',
-                   '-progress', 'pipe:1', '-nostats', out]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     text=True, **subprocess_flags())
-            for line in proc.stdout:
-                if line.startswith('out_time_ms=') and total_dur > 0:
-                    pbar.progress(min(int(line.strip().split('=')[1]) / 1_000_000 / total_dur, 1.0))
-            proc.wait()
-            if proc.returncode != 0:
-                raise subprocess.CalledProcessError(proc.returncode, cmd)
-
-            pbar.progress(1.0)
+            pbar.progress(1.0, text="🎵 MP3 변환 100%")
             status.success("✅ MP3 변환 완료!")
             st.session_state.mp3_result = ("success", f"🎵 MP3 변환 완료! → {out}")
         except Exception as e:
@@ -543,7 +995,10 @@ with tab2:
             st.session_state.mp3_target = None
             st.rerun()
 
-    if st.session_state.job == "cut":
+if st.session_state.job == "cut":
+    with tab2_slot, job_guard("cut") as proceed:
+        if not proceed:
+            st.rerun()   # 이전 실행이 이미 작업을 끝냈으면 결과를 보여주러 다시 그린다
         ffmpeg_exe = get_ffmpeg_path()
         segments = []
         pattern = re.compile(r'(?:\[|\(|^)?(\d{1,2}:\d{2}(?::\d{2})?)(?:\]|\)|:|-)?\s*(.*)')
@@ -568,17 +1023,29 @@ with tab2:
                 save_dir = os.path.join(folder, f"{os.path.splitext(os.path.basename(video_path))[0]}_편집본")
                 os.makedirs(save_dir, exist_ok=True)
                 bar = st.progress(0)
-                
+                total_len = probe_duration(video_path)
+                n = len(segments)
+
                 for i, (sec, title) in enumerate(segments):
                     out = os.path.join(save_dir, f"{i+1:02d}_{title}.mp4")
                     cmd = [ffmpeg_exe, '-y', '-ss', str(sec), '-i', video_path]
-                    if i < len(segments)-1: cmd += ['-t', str(segments[i+1][0]-sec)]
-                    
+                    if i < n - 1:
+                        seg_len = segments[i+1][0] - sec
+                        cmd += ['-t', str(seg_len)]
+                    else:
+                        seg_len = max(total_len - sec, 0)
+
                     if fast_mode: cmd += ['-c', 'copy', '-avoid_negative_ts', 'make_zero', out]
                     else: cmd += ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-c:a', 'aac', out]
-                    
-                    subprocess.run(cmd, check=True, **subprocess_flags())
-                    bar.progress((i+1)/len(segments))
+
+                    # 전체 막대 = (끝난 구간 + 현재 구간 진행률) / 구간 수, 글자는 현재 구간 기준
+                    def show_cut(frac, i=i, title=title, seg_len=seg_len):
+                        label = f"✂️ {i + 1}/{n} 구간 · {md_escape(title)}"
+                        label += f" · {frac * 100:.0f}%" if seg_len > 0 else ""
+                        bar.progress(min((i + frac) / n, 1.0), text=label)
+
+                    show_cut(0.0)
+                    run_ffmpeg_with_progress(cmd, seg_len, make_throttled(show_cut))
                 
                 st.session_state.cut_result = (
                     "success",

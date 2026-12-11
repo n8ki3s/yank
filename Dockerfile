@@ -34,6 +34,8 @@ RUN echo "cachebust=${CACHEBUST}" \
 
 # 다운로드 결과가 저장될 위치 (docker volume으로 매핑)
 ENV DOWNLOAD_DIR=/downloads
+# 서버 모드: '폴더 열기'·'붙여넣기' 버튼 대신 저장 위치 안내 (사용자 PC가 아니라 컨테이너에서 실행되므로)
+ENV YANK_SERVER_MODE=1
 RUN mkdir -p /downloads
 
 EXPOSE 8501
