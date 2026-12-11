@@ -9,7 +9,8 @@ services:
     ports:
       - "8501:8501"        # 시놀로지에서 원하는 포트로 앞 숫자만 변경
     volumes:
-      - ./downloads:/downloads   # 다운로드 저장 위치 (시놀로지 공유폴더로 변경 가능)
+      # 다운로드 저장 위치: 같은 폴더의 .env 에 DOWNLOAD_PATH=... 로 지정 (없으면 ./downloads)
+      - ${DOWNLOAD_PATH:-./downloads}:/downloads
     environment:
       - DOWNLOAD_DIR=/downloads
     restart: always

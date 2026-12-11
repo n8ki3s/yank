@@ -2,6 +2,9 @@
 ffmpeg.exe
 ffprobe.exe
 
+# 개인 배포 설정 (저장 경로 등) - .env.example 참고
+.env
+
 # 다운로드 결과물
 downloads/
 
