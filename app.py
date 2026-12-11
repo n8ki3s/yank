@@ -30,6 +30,9 @@ st.set_page_config(page_title="YANK - YouTube And Kut", page_icon="🎬", layout
 if 'url_input' not in st.session_state: st.session_state.url_input = ""
 if 'last_save_path' not in st.session_state: st.session_state.last_save_path = ""
 if 'is_processing' not in st.session_state: st.session_state.is_processing = False
+# 실행할 작업 종류: None | "download" | "cut" | "mp3"
+# (Streamlit은 모든 탭 코드를 매번 실행하므로, is_processing만으로는 어떤 탭의 작업인지 구분할 수 없다)
+if 'job' not in st.session_state: st.session_state.job = None
 if 'cut_result' not in st.session_state: st.session_state.cut_result = None
 if 'dl_result' not in st.session_state: st.session_state.dl_result = None
 if 'mp3_result' not in st.session_state: st.session_state.mp3_result = None
@@ -246,16 +249,20 @@ with tab1:
             if not url:
                 st.warning("주소를 입력하세요.")
             else:
+                st.session_state.job = "download"
                 st.session_state.is_processing = True
                 st.rerun()
 
     # 실제 다운로드 실행
-    if st.session_state.is_processing and url:
+    if st.session_state.job == "download":
         ffmpeg_path = get_ffmpeg_path()
         status = st.empty()
         pbar = st.progress(0)
-        
+
         try:
+            if not url:
+                raise ValueError("유튜브 주소가 비어 있습니다.")
+
             def progress_hook(d):
                 if d['status'] == 'downloading':
                     try:
@@ -285,6 +292,8 @@ with tab1:
             
             if "최고화질" in quality:
                 ydl_opts['format'] = 'bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+            elif "1080p" in quality:
+                ydl_opts['format'] = 'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080]/best'
             elif "720p" in quality:
                 ydl_opts['format'] = 'bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best'
             elif "MP3" in quality:
@@ -319,6 +328,7 @@ with tab1:
             st.session_state.dl_result = ("error", f"오류: {e}")
         finally:
             st.session_state.is_processing = False
+            st.session_state.job = None
             st.rerun()
 
     with col_open:
@@ -415,6 +425,7 @@ with tab2:
                 st.error(f"파일을 찾을 수 없습니다: {video_path}")
             else:
                 st.session_state.mp3_target = video_path
+                st.session_state.job = "mp3"
                 st.session_state.is_processing = True
                 st.rerun()
 
@@ -487,17 +498,20 @@ with tab2:
         elif not os.path.exists(video_path):
             st.error(f"파일을 찾을 수 없습니다: {video_path}")
         else:
+            st.session_state.job = "cut"
             st.session_state.is_processing = True
             st.rerun()
 
-    if st.session_state.is_processing and st.session_state.mp3_target:
+    if st.session_state.job == "mp3":
         ffmpeg_exe = get_ffmpeg_path()
         src = st.session_state.mp3_target
-        out = os.path.splitext(src)[0] + ".mp3"
         status = st.empty()
         pbar = st.progress(0)
         status.info("🎵 MP3 변환 중...")
         try:
+            if not src or not os.path.exists(src):
+                raise FileNotFoundError(f"파일을 찾을 수 없습니다: {src}")
+            out = os.path.splitext(src)[0] + ".mp3"
             probe = subprocess.run(
                 [get_ffprobe_path(), '-v', 'error', '-show_entries', 'format=duration',
                  '-of', 'default=nw=1:nk=1', src],
@@ -525,15 +539,19 @@ with tab2:
             st.session_state.mp3_result = ("error", f"오류: {e}")
         finally:
             st.session_state.is_processing = False
+            st.session_state.job = None
             st.session_state.mp3_target = None
+            st.rerun()
 
-    if st.session_state.is_processing and video_path and timestamps:
+    if st.session_state.job == "cut":
         ffmpeg_exe = get_ffmpeg_path()
-        lines = [l.strip() for l in timestamps.split('\n') if l.strip()]
         segments = []
         pattern = re.compile(r'(?:\[|\(|^)?(\d{1,2}:\d{2}(?::\d{2})?)(?:\]|\)|:|-)?\s*(.*)')
-        
+
         try:
+            if not video_path or not os.path.exists(video_path):
+                raise FileNotFoundError(f"파일을 찾을 수 없습니다: {video_path}")
+            lines = [l.strip() for l in (timestamps or "").split('\n') if l.strip()]
             for line in lines:
                 m = pattern.search(line)
                 if m:
@@ -571,4 +589,5 @@ with tab2:
             st.session_state.cut_result = ("error", f"오류: {e}")
         finally:
             st.session_state.is_processing = False
+            st.session_state.job = None
             st.rerun()

@@ -49,5 +49,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # 실행마다 고유값 → yt-dlp 업그레이드 레이어만 캐시 무효화 (앞 레이어는 캐시 유지)
+          build-args: |
+            CACHEBUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
